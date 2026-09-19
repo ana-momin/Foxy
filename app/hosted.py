@@ -11,6 +11,8 @@ so nobody consumes anybody else's detections and nobody inherits their tuning.
 
 from __future__ import annotations
 
+import json
+
 import datetime as dt
 import logging
 import os
@@ -193,6 +195,29 @@ def welcome(install_id: str) -> dict[str, Any]:
     }
 
 
+def _remember_delivery(p: dict[str, Any], entry: dict[str, Any]) -> None:
+    """One line of history per workspace per sweep.
+
+    The console used to know only the latest error, so "1 workspace is failing
+    to deliver" was all it could say: not since when, not how often, not
+    whether it had been fine yesterday. This is what the delivery strip on the
+    console is drawn from.
+    """
+    record(
+        "delivery",
+        subject=str(p["id"]),
+        detail=json.dumps(
+            {
+                "team": p.get("team", ""),
+                "sent": entry.get("alerts", 0),
+                "error": entry.get("error"),
+            }
+        ),
+        actor="schedule",
+        ok=not entry.get("error"),
+    )
+
+
 def run_sweep(only: tuple[str, ...] | None = None) -> dict[str, Any]:
     """One shared fetch, then a delivery pass per workspace.
 
@@ -280,6 +305,7 @@ def run_sweep(only: tuple[str, ...] | None = None) -> dict[str, Any]:
                 if row:
                     row.last_error = entry["error"]
             log.error("%s: %s", p["team"], entry["error"])
+            _remember_delivery(p, entry)
             results.append(entry)
             continue
 
@@ -324,6 +350,7 @@ def run_sweep(only: tuple[str, ...] | None = None) -> dict[str, Any]:
                 row = installs.get(s, p["id"])
                 if row:
                     row.last_error = entry["error"]
+        _remember_delivery(p, entry)
         results.append(entry)
 
     record(

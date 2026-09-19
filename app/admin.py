@@ -27,7 +27,7 @@ from fastapi import APIRouter, Form
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from sqlalchemy import func, select
 
-from . import budget, installs, messages, runtime, schedule
+from . import budget, delivery, installs, messages, runtime, schedule
 from .config import settings
 from .db import (
     Alert,
@@ -320,6 +320,37 @@ font-family:"JetBrains Mono",monospace;padding-top:1px}
   .log summary{grid-template-columns:48px 1fr;row-gap:4px}
   .log .by{grid-column:2}
 }
+
+.dcard{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.d-top{display:flex;align-items:baseline;gap:14px;padding:18px 22px;border-bottom:1px solid var(--line)}
+.d-top h3{margin:0;font-size:16.5px;font-weight:650;letter-spacing:-.01em;color:var(--txt)}
+.d-span{font-size:13.5px;color:var(--dim)}
+.dcard .rows{border:0;border-radius:0;background:none;margin:0}
+.d-row{padding:16px 22px 18px;border-top:1px solid var(--line)}
+.d-row:first-child{border-top:0}
+.d-hd{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:14px}
+.d-hd b{font-weight:650;color:var(--txt)}
+.d-ico{width:19px;height:19px;border-radius:50%;display:grid;place-items:center;color:#fff;background:#2FB380;flex:none}
+.d-ico svg{width:12px;height:12px}
+.d-row.bad .d-ico{background:#E5484D}
+.d-ch{color:var(--dim);font-size:13px}
+.d-up{margin-left:auto;color:var(--dim);font-size:13px}
+.d-row.bad .d-up{color:#B4232A}
+.d-strip{display:flex;gap:2px;height:22px}
+.d-strip i{flex:1;border-radius:1.5px;min-width:2px}
+.d-ok{background:#2FB380}
+.d-partial{background:#F2B53A}
+.d-down{background:#E5484D}
+.d-none{background:#ECE6DF}
+.d-strip i:hover{filter:brightness(.92)}
+.d-why{margin-top:14px;border:1px solid #F4C9C4;background:#FFF7F6;border-left:3px solid #E5484D;border-radius:10px;padding:12px 14px}
+.d-when{font-size:13px;color:#8C1D22}
+.d-why p{margin:6px 0 0;font-size:13.5px;line-height:1.55;color:var(--txt2)}
+.d-why details{margin-top:8px}
+.d-why summary{cursor:pointer;font-size:12.5px;color:var(--dim)}
+.d-why code{display:block;margin-top:6px;white-space:pre-wrap;word-break:break-word;font:12px/1.55 "JetBrains Mono",ui-monospace,monospace;color:var(--txt2);background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.state a{display:inline-flex;align-items:center;gap:9px;color:inherit;text-decoration:none}
+.state .go{margin-left:4px;font-size:12px;font-weight:600;color:#8A5418;text-decoration:underline;text-underline-offset:3px}
 """
 
 
@@ -502,8 +533,12 @@ def gather() -> dict[str, Any]:
     # and thrown away, which is the shape of the very first bug Foxy had.
     broken = [r for r in live if r["error"]]
     if broken:
+        # Name it when there is one: "YC alert is failing to deliver" is
+        # something to act on, "1 workspace is failing to deliver" is a puzzle.
         problems.append(
-            count(len(broken), "workspace is", "workspaces are") + " failing to deliver"
+            f'{broken[0]["team"]} is failing to deliver'
+            if len(broken) == 1
+            else count(len(broken), "workspace is", "workspaces are") + " failing to deliver"
         )
 
     if failing:
@@ -550,8 +585,11 @@ def gather() -> dict[str, Any]:
     )
     busiest = max(days, key=lambda d: d["count"]) if days else None
 
+    deliveries = delivery.history([str(r["id"]) for r in live])
+
     return {
         "ok": not problems,
+        "deliveries": deliveries,
         "week": days,
         "week_total": this_week,
         "week_before": last_week,
@@ -584,6 +622,104 @@ def gather() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+
+_CHECK = (
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" '
+    'stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>'
+)
+_BANG = (
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" '
+    'stroke-linecap="round"><path d="M12 7v6M12 17h.01"/></svg>'
+)
+
+
+def _delivery_card(d: dict[str, Any]) -> str:
+    """A status page for delivery: one row per workspace, a bar per day.
+
+    Modelled on the status pages people already know how to read - green is a
+    day every sweep delivered, amber a day some did not, red a day none did,
+    grey a day with no record. A failing workspace gets the part a status page
+    usually hides: since when, how many sweeps in a row, what the error means,
+    and the error itself.
+    """
+    live = [w for w in d["workspaces"] if w["active"]]
+    hist = d.get("deliveries") or {}
+    # Before the first recorded sweep there is nothing to draw, and a strip of
+    # grey bars would only say so at length.
+    if not live or not any(h["sweeps"] for h in hist.values()):
+        return ""
+
+    first_day = last_day = None
+    rows = ""
+    for w in live:
+        h = hist.get(str(w["id"]))
+        if not h:
+            continue
+        bars = h["bars"]
+        first_day = first_day or bars[0]["date"]
+        last_day = bars[-1]["date"]
+
+        strip = ""
+        for b in bars:
+            if b["state"] == "none":
+                tip = f'{b["date"]:%d %b} · no sweep recorded'
+            else:
+                runs = b["ok"] + b["bad"]
+                tip = (
+                    f'{b["date"]:%d %b} · {runs} sweep{"" if runs == 1 else "s"}'
+                    + (f', {b["bad"]} failed' if b["bad"] else ", all delivered")
+                    + (f' · {b["sent"]} alert{"" if b["sent"] == 1 else "s"}' if b["sent"] else "")
+                )
+            strip += f'<i class="d-{b["state"]}" title="{html.escape(tip, quote=True)}"></i>'
+
+        failing = h["failing"] or bool(w["error"])
+        uptime = h["uptime"]
+        figure = (
+            f"{uptime:.2f}% delivered" if uptime is not None and uptime < 100
+            else "100% delivered" if uptime is not None
+            else "no history yet"
+        )
+        channel = f'#{html.escape(w["channel_name"])}' if w["channel_name"] else ""
+
+        detail = ""
+        if failing:
+            error = h["last_error"] or w["error"] or ""
+            since = h["since"]
+            when = (
+                f'Failing since <b>{since:%d %b, %H:%M} UTC</b>'
+                + (f' &middot; {h["streak"]} sweeps in a row' if h["streak"] > 1 else "")
+                if since
+                else "Failing on the latest sweep"
+            )
+            detail = f"""
+      <div class="d-why">
+        <div class="d-when">{when}</div>
+        <p>{html.escape(delivery.explain(error))}</p>
+        <details><summary>The error</summary><code>{html.escape(error)}</code></details>
+      </div>"""
+
+        rows += f"""
+    <div class="d-row{" bad" if failing else ""}">
+      <div class="d-hd">
+        <span class="d-ico">{_BANG if failing else _CHECK}</span>
+        <b>{html.escape(w["team"])}</b>
+        <span class="d-ch">{channel}</span>
+        <span class="d-up">{figure}</span>
+      </div>
+      <div class="d-strip">{strip}</div>{detail}
+    </div>"""
+
+    if not rows:
+        return ""
+    span = f"{first_day:%d %b} &ndash; {last_day:%d %b %Y}" if first_day and last_day else ""
+    return f"""
+  <div class="sec" id="delivery">
+    <div class="dcard">
+      <div class="d-top"><h3>Delivery status</h3><span class="d-span">{span}</span></div>
+      <div class="rows">{rows}</div>
+    </div>
+  </div>"""
+
 @router.get("/admin", response_model=None)
 def console(key: str = "") -> HTMLResponse:
     if not _authorised(key):
@@ -597,7 +733,10 @@ def console(key: str = "") -> HTMLResponse:
     if d["ok"]:
         state = '<span class="pip"></span>everything normal'
     else:
-        state = f'<span class="pip warn"></span>{html.escape(d["problems"][0])}'
+        first = d["problems"][0]
+        state = f'<span class="pip warn"></span>{html.escape(first)}'
+        if "failing to deliver" in first:
+            state = f'<a href="#delivery">{state}<span class="go">See why</span></a>'
 
     week = d["week"]
     peak = max((x["count"] for x in week), default=0) or 1
@@ -765,6 +904,8 @@ def console(key: str = "") -> HTMLResponse:
       <em>{footnote}</em>
     </div>
   </div>
+
+  {_delivery_card(d)}
 
   {attention}
 

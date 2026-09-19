@@ -23,6 +23,7 @@ import re
 import logging
 
 from . import crossref
+from .keys import fit
 from .config import load_rules, settings
 from .db import (
     Alert,
@@ -136,7 +137,7 @@ class Engine:
         return settings.dry_run if self._dry_run is None else self._dry_run
 
     def _key(self, sig: Signal) -> str:
-        return f"{self.namespace}{sig.fingerprint}"
+        return fit(f"{self.namespace}{sig.fingerprint}")
 
     # -- main entry point --------------------------------------------------
 
@@ -184,8 +185,15 @@ class Engine:
                 prefetched=prefetched,
             )
 
-        # Promote anything YC has now confirmed, then deliver.
-        self._promote_confirmations()
+        # Promote anything YC has now confirmed, then deliver. A promotion is a
+        # courtesy reply in an old thread; delivery is the product. Whatever
+        # goes wrong with the first must never stop the second - it did, from
+        # 17 September, for every sweep of the YC workspace.
+        try:
+            self._promote_confirmations()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("promotions failed; delivering anyway")
+            result.delivery_errors.append(f"promotions: {exc}"[:200])
         self._deliver(result)
         self._forget_undelivered(result)
         self._report_degraded()
@@ -461,27 +469,43 @@ class Engine:
                     continue
 
                 url = ent.company_url or "https://www.ycombinator.com/companies"
-                blocks, text = build_promotion(ent.name, ent.lead_time_days, url)
+                # The entity key already starts with the namespace. Adding it
+                # again made a 67-character key for a 64-character column, and
+                # that one row stopped the YC workspace for two days.
+                bare = ent.entity_key.removeprefix(self.namespace)
+                posted = False
                 try:
-                    if not self.dry_run and self.slack.usable:
-                        self.slack.post(
-                            blocks, text, thread_ts=original.ts, channel=original.channel
+                    # One savepoint per promotion: a bad row rolls back itself,
+                    # not every other promotion and not the sweep.
+                    with s.begin_nested():
+                        blocks, text = build_promotion(ent.name, ent.lead_time_days, url)
+                        if not self.dry_run and self.slack.usable:
+                            self.slack.post(
+                                blocks, text, thread_ts=original.ts, channel=original.channel
+                            )
+                            posted = True
+                        ent.confirm_notified = True
+                        s.add(
+                            Alert(
+                                fingerprint=fit(f"{self.namespace}promo:{bare}"),
+                                entity_key=ent.entity_key,
+                                source="yc_directory",
+                                kind="promotion",
+                                channel=original.channel,
+                                ts=original.ts,
+                                confidence=1.0,
+                                payload={"days": ent.lead_time_days},
+                            )
                         )
-                    ent.confirm_notified = True
-                    s.add(
-                        Alert(
-                            fingerprint=f"{self.namespace}promo:{ent.entity_key}",
-                            entity_key=ent.entity_key,
-                            source="yc_directory",
-                            kind="promotion",
-                            channel=original.channel,
-                            ts=original.ts,
-                            confidence=1.0,
-                            payload={"days": ent.lead_time_days},
-                        )
-                    )
-                except Exception:  # noqa: BLE001 - retry next sweep
-                    log.exception("promotion post failed for %s", ent.name)
+                        s.flush()
+                except Exception:  # noqa: BLE001 - one promotion, never the sweep
+                    log.exception("promotion failed for %s", ent.name)
+                    if posted:
+                        # The reply is already in Slack. Whatever went wrong
+                        # afterwards, it must not be posted again next sweep -
+                        # which is what every failed sweep since 17 September did.
+                        ent.confirm_notified = True
+                        s.flush()
 
     # -- delivery -----------------------------------------------------------
 
