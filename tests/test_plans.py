@@ -530,8 +530,28 @@ def test_a_workspace_at_its_cap_is_surfaced(db, admin):
     d = gather()
 
     assert d["ok"] is False
-    assert any("run out of alerts" in p for p in d["problems"]), d["problems"]
+    # Named, so it can be acted on: "1 workspace has run out of alerts" was a
+    # puzzle to solve before it was a thing to fix.
+    team = d["workspaces"][0]["team"]
+    assert any(p == f"{team} has used all its alerts" for p in d["problems"]), d["problems"]
     assert d["workspaces"][0]["at_cap"] is True
+
+
+def test_the_warning_pill_is_a_small_dot_not_a_callout(db, admin):
+    """The console's warning classes once shared a name with the install pages'
+    warning callout, so the status dot inherited its padding, margins and
+    border and rendered as a large orange blob. Nothing on the console may use
+    the bare class again."""
+    import re
+
+    from app.config import settings
+
+    _install(db, team_id="T-CAP2", alerts_used=settings.free_alert_quota)
+    page = admin.get(f"/admin?key={ADMIN}").text
+    console = page[page.index('<div class="adm">'):]
+    assert not re.search(r'class="[^"]*(?<![\w-])warn(?![\w-])', console)
+    assert 'class="pip is-warn"' in console
+    assert 'href="#needs"' in console, "the pill leads to the button that fixes it"
 
 
 def test_an_install_without_a_channel_is_surfaced(db, admin):
@@ -884,12 +904,13 @@ def test_the_headline_reads_like_english(db, admin):
 
     _install(db, team_id="T-ONE", alerts_used=settings.free_alert_quota)
     one = gather()["problems"]
-    assert any("1 workspace has run out" in p for p in one), one
+    # One is named; several are counted, in English either way.
+    assert any(p.endswith("has used all its alerts") for p in one), one
     assert not any("(s)" in p for p in one), one
 
     _install(db, team_id="T-TWO", alerts_used=settings.free_alert_quota)
     two = gather()["problems"]
-    assert any("2 workspaces have run out" in p for p in two), two
+    assert any("2 workspaces have used all their alerts" in p for p in two), two
 
 
 def test_the_activity_log_records_what_was_done(db, admin):

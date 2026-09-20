@@ -52,35 +52,36 @@ def _run(db, ws: str, at: dt.datetime, error: str | None, sent: int = 2):
         )
 
 
-def test_a_healthy_workspace_is_all_green(db):
+def test_everything_working_is_all_green(db):
     from app import delivery
 
     now = dt.datetime.utcnow()
     for d in range(3):
         _run(db, "A", now - dt.timedelta(days=d, hours=1), None)
 
-    h = delivery.history(["A"], days=5)["A"]
+    h = delivery.status(["A"], days=5)
     assert [b["state"] for b in h["bars"]][-3:] == ["ok", "ok", "ok"]
-    assert h["uptime"] == 100
-    assert h["failing"] is False
+    assert h["health"] == 100
+    assert h["ok"] is True
 
 
-def test_a_failing_workspace_says_since_when_and_how_many_in_a_row(db):
+def test_a_failure_says_which_part_since_when_and_how_many(db):
     from app import delivery
 
     now = dt.datetime.utcnow()
     _run(db, "B", now - dt.timedelta(days=3), None)
     first_bad = now - dt.timedelta(days=2)
-    _run(db, "B", first_bad, ERR)
-    _run(db, "B", now - dt.timedelta(days=1), ERR)
-    _run(db, "B", now - dt.timedelta(hours=1), ERR)
+    for at in (first_bad, now - dt.timedelta(days=1), now - dt.timedelta(hours=1)):
+        _run(db, "B", at, ERR)
 
-    h = delivery.history(["B"], days=5)["B"]
-    assert h["failing"] is True
-    assert h["streak"] == 3
-    assert abs((h["since"] - first_bad).total_seconds()) < 1
+    h = delivery.status(["B"], days=5)
+    assert h["ok"] is False
+    broken = h["broken"][0]
+    assert broken["name"] == "B"
+    assert broken["times"] == 3
+    assert abs((broken["since"] - first_bad).total_seconds()) < 1
     assert h["bars"][-1]["state"] == "down"
-    assert h["uptime"] == 25
+    assert h["health"] == 25
 
 
 def test_a_day_with_some_failures_is_amber_not_red(db):
@@ -90,7 +91,7 @@ def test_a_day_with_some_failures_is_amber_not_red(db):
     _run(db, "C", day.replace(hour=4), None)
     _run(db, "C", day.replace(hour=13), "ReadTimeout")
 
-    bars = delivery.history(["C"], days=3)["C"]["bars"]
+    bars = delivery.status(["C"], days=3)["bars"]
     assert "partial" in [b["state"] for b in bars]
 
 
@@ -101,6 +102,21 @@ def test_the_error_is_explained_in_words():
     assert "reinstall" in delivery.explain("invalid_auth").lower()
     assert "channel" in delivery.explain("channel_not_found")
     assert delivery.explain(None) == ""
+
+
+def test_a_failing_source_counts_too(db):
+    """Delivery is not the only way Foxy can be broken."""
+    from app import delivery
+
+    now = dt.datetime.utcnow()
+    with db.session() as s:
+        s.add(db.SourceRun(source="yc_directory", ok=False, error="ReadTimeout", ran_at=now - dt.timedelta(hours=1)))
+    _run(db, "D", now - dt.timedelta(hours=1), None)
+
+    h = delivery.status(["D"], days=3)
+    assert h["ok"] is False
+    assert any(b["name"] == "yc directory" for b in h["broken"])
+    assert h["bars"][-1]["state"] == "partial", "some worked, some did not"
 
 
 def test_the_console_shows_it(db):
@@ -122,8 +138,10 @@ def test_the_console_shows_it(db):
 
     page = TestClient(app).get("/admin?key=k").text
     assert 'id="delivery"' in page
+    assert "System status" in page
     assert "YC alert is failing to deliver" in page, "the headline names the workspace"
     assert "See why" in page
-    assert "Failing since" in page
+    assert "failing since" in page
     assert "longer than its database column" in page
     assert "value too long" in page, "the raw error is still there underneath"
+    assert page.count('class="d-strip"') == 1, "one strip for all of Foxy, not one per channel"

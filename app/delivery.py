@@ -1,11 +1,17 @@
-"""Delivery history per workspace, for the console's status strip.
+"""One status strip for the whole of Foxy.
 
-"1 workspace is failing to deliver" was the whole of what the console could
-say about the outage that began on 17 September: not which workspace, not since
-when, not why, and not whether this was new or the tenth time. Each sweep now
-leaves one `delivery` event per workspace, and this turns them into what a
-status page shows - a bar a day, an uptime figure, how long the current
-failure has lasted, and the error in words a person can act on.
+"1 workspace is failing to deliver" was the whole of what the console could say
+about the outage that began on 17 September: not which workspace, not since
+when, not why, and not whether this was new or the tenth time.
+
+Every sweep now leaves one `delivery` event per workspace, and the sources
+already leave a run each. This turns both into what a status page shows: one
+bar a day for all of Foxy, a health figure, and - when something is wrong -
+which part, since when, and the error in words a person can act on.
+
+A day is green only if everything that ran that day worked: every delivery to
+every workspace, and every source. One red bar means that day had a stretch
+where Foxy was not doing its job.
 """
 
 from __future__ import annotations
@@ -17,7 +23,7 @@ from typing import Any
 
 from sqlalchemy import select
 
-from .db import Event, session
+from .db import Event, SourceRun, session
 
 # Three months, as a status page shows: long enough to tell a bad week from a
 # bad habit.
@@ -58,9 +64,9 @@ _EXPLAIN: list[tuple[re.Pattern[str], str]] = [
         "sweep.",
     ),
     (
-        re.compile(r"timed? ?out|timeout|ConnectionError|ConnectTimeout", re.I),
-        "Slack did not answer in time. Usually temporary; worth a look if it "
-        "repeats for more than a day.",
+        re.compile(r"timed? ?out|timeout|ConnectionError|ConnectTimeout|ReadTimeout", re.I),
+        "Something Foxy depends on did not answer in time. Usually temporary; worth "
+        "a look if it repeats for more than a day.",
     ),
 ]
 
@@ -71,74 +77,86 @@ def explain(error: str | None) -> str:
     for pattern, words in _EXPLAIN:
         if pattern.search(error):
             return words
-    return "Foxy could not deliver to this workspace. The error below is what the sweep reported."
+    return "The error below is what the sweep reported."
 
 
-def history(install_ids: list[str], days: int = DAYS) -> dict[str, dict[str, Any]]:
-    """For each workspace: a bar per day, uptime, and the current failure."""
+def status(install_ids: list[str], days: int = DAYS) -> dict[str, Any]:
+    """Foxy's health, as one strip.
+
+    Every check that ran in the window counts once: a delivery to a workspace,
+    a read of a source. A day is green when all of them worked.
+    """
     now = _utcnow()
     start = (now - dt.timedelta(days=days - 1)).date()
     since = dt.datetime.combine(start, dt.time.min)
+    wanted = set(install_ids)
 
     with session() as s:
-        rows = (
-            s.execute(
-                select(Event.at, Event.subject, Event.ok, Event.detail)
-                .where(Event.kind == "delivery", Event.at >= since)
-                .order_by(Event.at.asc())
-            )
-            .all()
-        )
+        events = s.execute(
+            select(Event.at, Event.subject, Event.ok, Event.detail)
+            .where(Event.kind == "delivery", Event.at >= since)
+            .order_by(Event.at.asc())
+        ).all()
+        runs = s.execute(
+            select(SourceRun.ran_at, SourceRun.source, SourceRun.ok, SourceRun.error)
+            .where(SourceRun.ran_at >= since)
+            .order_by(SourceRun.ran_at.asc())
+        ).all()
 
-    by_ws: dict[str, list[tuple[dt.datetime, bool, dict[str, Any]]]] = {i: [] for i in install_ids}
-    for at, subject, ok, detail in rows:
-        if subject not in by_ws:
-            continue
+    # (when, ok, part, name, error) - one row per thing that ran.
+    checks: list[tuple[dt.datetime, bool, str, str, str | None]] = []
+    for at, subject, ok, detail in events:
+        if subject not in wanted:
+            continue  # a workspace that has since been removed
         try:
             info = json.loads(detail or "{}")
         except ValueError:
             info = {}
-        by_ws[subject].append((at, bool(ok), info))
+        checks.append((at, bool(ok), "delivery", info.get("team") or "a workspace", info.get("error")))
+    for ran_at, source, ok, error in runs:
+        checks.append((ran_at, bool(ok), "source", source.replace("_", " "), error))
 
-    out: dict[str, dict[str, Any]] = {}
-    for ws, runs in by_ws.items():
-        bars = []
-        for n in range(days):
-            day = start + dt.timedelta(days=n)
-            todays = [r for r in runs if r[0].date() == day]
-            good = sum(1 for r in todays if r[1])
-            bad = len(todays) - good
-            sent = sum(int(r[2].get("sent") or 0) for r in todays)
-            if not todays:
-                state = "none"
-            elif bad == 0:
-                state = "ok"
-            elif good == 0:
-                state = "down"
-            else:
-                state = "partial"
-            bars.append({"date": day, "state": state, "ok": good, "bad": bad, "sent": sent})
+    checks.sort(key=lambda c: c[0])
 
-        total = len(runs)
-        good = sum(1 for r in runs if r[1])
+    bars = []
+    for n in range(days):
+        day = start + dt.timedelta(days=n)
+        todays = [c for c in checks if c[0].date() == day]
+        good = sum(1 for c in todays if c[1])
+        bad = len(todays) - good
+        if not todays:
+            state = "none"
+        elif bad == 0:
+            state = "ok"
+        elif good == 0:
+            state = "down"
+        else:
+            state = "partial"
+        parts = sorted({c[3] for c in todays if not c[1]})
+        bars.append({"date": day, "state": state, "ok": good, "bad": bad, "parts": parts})
 
-        # The current failure: the unbroken run of failed sweeps ending now.
-        streak = 0
-        first_bad: dt.datetime | None = None
-        for at, ok, _info in reversed(runs):
-            if ok:
-                break
-            streak += 1
-            first_bad = at
-        last_error = next((r[2].get("error") for r in reversed(runs) if not r[1]), None)
+    total = len(checks)
+    good = sum(1 for c in checks if c[1])
 
-        out[ws] = {
-            "bars": bars,
-            "sweeps": total,
-            "uptime": (good / total * 100) if total else None,
-            "failing": streak > 0,
-            "streak": streak,
-            "since": first_bad,
-            "last_error": last_error,
-        }
-    return out
+    # What is wrong now: the unbroken run of failures at the end, per part.
+    failures = [c for c in checks if not c[1]]
+    broken: dict[str, dict[str, Any]] = {}
+    for at, _ok, part, name, error in failures:
+        # Only count it as current if nothing of the same name has succeeded since.
+        later_ok = any(c[0] > at and c[1] and c[3] == name for c in checks)
+        if later_ok:
+            continue
+        entry = broken.setdefault(name, {"part": part, "name": name, "since": at, "times": 0, "error": error})
+        entry["times"] += 1
+        entry["since"] = min(entry["since"], at)
+        entry["error"] = entry["error"] or error
+
+    return {
+        "bars": bars,
+        "checks": total,
+        "health": (good / total * 100) if total else None,
+        "ok": not broken,
+        "broken": sorted(broken.values(), key=lambda b: b["since"]),
+        "workspaces": len(wanted),
+        "sources": len({c[3] for c in checks if c[2] == "source"}),
+    }

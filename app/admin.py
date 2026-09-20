@@ -73,9 +73,9 @@ body{background:#FBF8F5;color:#171310}
 .state{display:inline-flex;align-items:center;gap:9px;margin-left:auto;
 font-size:13.5px;color:var(--txt2);background:var(--card);border:1px solid var(--line);
 border-radius:999px;padding:7px 15px 7px 13px}
-.state.warn{border-color:#F0D4AF;background:#FFFBF5;color:#8A5418}
+.state.is-warn{border-color:#F0D4AF;background:#FFFBF5;color:#8A5418}
 .pip{width:7px;height:7px;border-radius:50%;background:var(--up);flex:none}
-.pip.warn{background:var(--warn)}
+.pip.is-warn{background:var(--warn)}
 .top{margin-bottom:34px}
 
 .figs{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
@@ -136,7 +136,7 @@ overflow:hidden}
 gap:12px;padding:13px 18px;border-top:1px solid var(--line);font-size:13.5px}
 .srcs>.src:first-child{border-top:0}
 .src i{width:6px;height:6px;border-radius:50%;background:var(--up);font-style:normal}
-.src i.warn{background:var(--warn)}
+.src i.is-warn{background:var(--warn)}
 .src .src-n{color:var(--txt);font-weight:500}
 .src .src-c{color:var(--brand);font-weight:600;font-size:12.5px;
 font-family:"JetBrains Mono",monospace;min-width:38px;text-align:right}
@@ -184,7 +184,7 @@ font-family:inherit;white-space:nowrap;transition:border-color .15s,color .15s}
 .bar{height:5px;border-radius:3px;background:var(--line);overflow:hidden;
 margin-bottom:12px}
 .bar span{display:block;height:100%;background:var(--brand);border-radius:3px}
-.bar.warn span{background:var(--warn)}
+.bar.is-warn span{background:var(--warn)}
 
 /* The sweep's remaining life. Counts down from the newest commit, because
    GitHub stops a scheduled workflow 60 days after the last one. */
@@ -194,7 +194,7 @@ letter-spacing:.09em;text-transform:uppercase;color:var(--dim);
 font-family:"JetBrains Mono",monospace;margin-bottom:11px}
 .sched-h b{margin-left:auto;font-size:15px;letter-spacing:-.02em;text-transform:none;
 color:var(--txt);font-weight:600;font-variant-numeric:tabular-nums}
-.sched.warn .sched-h b{color:#8A5418}
+.sched.is-warn .sched-h b{color:#8A5418}
 .sched-s{font-size:12.5px;color:var(--dim);margin-top:10px}
 .sched-s b{color:var(--txt2);font-weight:500}
 
@@ -546,7 +546,9 @@ def gather() -> dict[str, Any]:
     stalled = [r for r in live if r["at_cap"]]
     if stalled:
         problems.append(
-            count(len(stalled), "workspace has", "workspaces have") + " run out of alerts"
+            f'{stalled[0]["team"]} has used all its alerts'
+            if len(stalled) == 1
+            else count(len(stalled), "workspace has", "workspaces have") + " used all their alerts"
         )
     unfinished = [r for r in live if r["no_channel"]]
     if unfinished:
@@ -585,11 +587,11 @@ def gather() -> dict[str, Any]:
     )
     busiest = max(days, key=lambda d: d["count"]) if days else None
 
-    deliveries = delivery.history([str(r["id"]) for r in live])
+    health = delivery.status([str(r["id"]) for r in live])
 
     return {
         "ok": not problems,
-        "deliveries": deliveries,
+        "health": health,
         "week": days,
         "week_total": this_week,
         "week_before": last_week,
@@ -633,92 +635,65 @@ _BANG = (
 )
 
 
-def _delivery_card(d: dict[str, Any]) -> str:
-    """A status page for delivery: one row per workspace, a bar per day.
+def _status_card(d: dict[str, Any]) -> str:
+    """One row for the whole of Foxy: is it working, how often, and if not, what.
 
-    Modelled on the status pages people already know how to read - green is a
-    day every sweep delivered, amber a day some did not, red a day none did,
-    grey a day with no record. A failing workspace gets the part a status page
-    usually hides: since when, how many sweeps in a row, what the error means,
-    and the error itself.
+    Per-workspace rows were the first version of this. They answered a question
+    nobody was asking - the console is read by one person who runs all of it,
+    and what they want to know at a glance is whether Foxy is doing its job.
+    A workspace is named only when it is the thing that broke.
     """
-    live = [w for w in d["workspaces"] if w["active"]]
-    hist = d.get("deliveries") or {}
-    # Before the first recorded sweep there is nothing to draw, and a strip of
-    # grey bars would only say so at length.
-    if not live or not any(h["sweeps"] for h in hist.values()):
-        return ""
+    h = d.get("health") or {}
+    bars = h.get("bars") or []
+    if not h.get("checks"):
+        return ""  # nothing has been recorded yet; a grey strip says only that
 
-    first_day = last_day = None
-    rows = ""
-    for w in live:
-        h = hist.get(str(w["id"]))
-        if not h:
-            continue
-        bars = h["bars"]
-        first_day = first_day or bars[0]["date"]
-        last_day = bars[-1]["date"]
+    strip = ""
+    for b in bars:
+        if b["state"] == "none":
+            tip = f'{b["date"]:%d %b} · nothing ran'
+        else:
+            ran = b["ok"] + b["bad"]
+            tip = f'{b["date"]:%d %b} · {ran} check{"" if ran == 1 else "s"}'
+            tip += f', {b["bad"]} failed: {", ".join(b["parts"][:3])}' if b["bad"] else ", all fine"
+        strip += f'<i class="d-{b["state"]}" title="{html.escape(tip, quote=True)}"></i>'
 
-        strip = ""
-        for b in bars:
-            if b["state"] == "none":
-                tip = f'{b["date"]:%d %b} · no sweep recorded'
-            else:
-                runs = b["ok"] + b["bad"]
-                tip = (
-                    f'{b["date"]:%d %b} · {runs} sweep{"" if runs == 1 else "s"}'
-                    + (f', {b["bad"]} failed' if b["bad"] else ", all delivered")
-                    + (f' · {b["sent"]} alert{"" if b["sent"] == 1 else "s"}' if b["sent"] else "")
-                )
-            strip += f'<i class="d-{b["state"]}" title="{html.escape(tip, quote=True)}"></i>'
+    ok = h.get("ok", True)
+    health = h.get("health")
+    figure = "100% healthy" if health == 100 else f"{health:.2f}% healthy" if health is not None else ""
+    counts = (
+        f'{h["workspaces"]} workspace{"" if h["workspaces"] == 1 else "s"}'
+        f' &middot; {h["sources"]} source{"" if h["sources"] == 1 else "s"}'
+    )
 
-        failing = h["failing"] or bool(w["error"])
-        uptime = h["uptime"]
-        figure = (
-            f"{uptime:.2f}% delivered" if uptime is not None and uptime < 100
-            else "100% delivered" if uptime is not None
-            else "no history yet"
-        )
-        channel = f'#{html.escape(w["channel_name"])}' if w["channel_name"] else ""
-
-        detail = ""
-        if failing:
-            error = h["last_error"] or w["error"] or ""
-            since = h["since"]
-            when = (
-                f'Failing since <b>{since:%d %b, %H:%M} UTC</b>'
-                + (f' &middot; {h["streak"]} sweeps in a row' if h["streak"] > 1 else "")
-                if since
-                else "Failing on the latest sweep"
-            )
-            detail = f"""
+    detail = ""
+    for bad in h.get("broken", []):
+        error = bad.get("error") or ""
+        detail += f"""
       <div class="d-why">
-        <div class="d-when">{when}</div>
+        <div class="d-when">{html.escape(bad["name"])} &middot; failing since
+          <b>{bad["since"]:%d %b, %H:%M} UTC</b>{f' &middot; {bad["times"]} in a row' if bad["times"] > 1 else ""}</div>
         <p>{html.escape(delivery.explain(error))}</p>
-        <details><summary>The error</summary><code>{html.escape(error)}</code></details>
+        {f'<details><summary>The error</summary><code>{html.escape(error)}</code></details>' if error else ""}
       </div>"""
 
-        rows += f"""
-    <div class="d-row{" bad" if failing else ""}">
-      <div class="d-hd">
-        <span class="d-ico">{_BANG if failing else _CHECK}</span>
-        <b>{html.escape(w["team"])}</b>
-        <span class="d-ch">{channel}</span>
-        <span class="d-up">{figure}</span>
-      </div>
-      <div class="d-strip">{strip}</div>{detail}
-    </div>"""
-
-    if not rows:
-        return ""
-    span = f"{first_day:%d %b} &ndash; {last_day:%d %b %Y}" if first_day and last_day else ""
+    span = f"{bars[0]['date']:%d %b} &ndash; {bars[-1]['date']:%d %b %Y}" if bars else ""
     return f"""
   <div class="sec" id="delivery">
     <div class="dcard">
-      <div class="d-top"><h3>Delivery status</h3><span class="d-span">{span}</span></div>
-      <div class="rows">{rows}</div>
+      <div class="d-top"><h3>System status</h3><span class="d-span">{span}</span></div>
+      <div class="d-row{"" if ok else " bad"}">
+        <div class="d-hd">
+          <span class="d-ico">{_CHECK if ok else _BANG}</span>
+          <b>{"Everything is working" if ok else "Something is not working"}</b>
+          <span class="d-ch">{counts}</span>
+          <span class="d-up">{figure}</span>
+        </div>
+        <div class="d-strip">{strip}</div>{detail}
+      </div>
     </div>
   </div>"""
+
 
 @router.get("/admin", response_model=None)
 def console(key: str = "") -> HTMLResponse:
@@ -734,9 +709,15 @@ def console(key: str = "") -> HTMLResponse:
         state = '<span class="pip"></span>everything normal'
     else:
         first = d["problems"][0]
-        state = f'<span class="pip warn"></span>{html.escape(first)}'
-        if "failing to deliver" in first:
-            state = f'<a href="#delivery">{state}<span class="go">See why</span></a>'
+        state = f'<span class="pip is-warn"></span>{html.escape(first)}'
+        # Every warning leads somewhere: to why, or to the button that fixes it.
+        target = (
+            ("#delivery", "See why") if "failing to deliver" in first
+            else ("#needs", "Sort it") if "alerts" in first or "channel" in first
+            else None
+        )
+        if target:
+            state = f'<a href="{target[0]}">{state}<span class="go">{target[1]}</span></a>'
 
     week = d["week"]
     peak = max((x["count"] for x in week), default=0) or 1
@@ -805,7 +786,7 @@ def console(key: str = "") -> HTMLResponse:
     </div>"""
             for w in needs
         )
-        attention = f'<div class="sec"><h2>Needs you</h2><div class="att">{rows}</div></div>'
+        attention = f'<div class="sec" id="needs"><h2>Needs you</h2><div class="att">{rows}</div></div>'
 
     # Sources as a health strip: a dot each, and a number only when there is news.
     # A grid rather than a row of pills: six items at different widths wrapped
@@ -813,7 +794,7 @@ def console(key: str = "") -> HTMLResponse:
     # compare. Aligned columns make the odd one out obvious.
     chips = "".join(
         '<div class="src">'
-        f'<i class="{"" if i["ok"] else "warn"}"></i>'
+        f'<i class="{"" if i["ok"] else "is-warn"}"></i>'
         f'<span class="src-n">{html.escape(name.replace("_", " "))}</span>'
         f'<span class="src-c">{("+" + str(i["new"])) if i["ok"] and i["new"] else ""}</span>'
         f'<span class="src-t">{_ago(_parse(i["ran_at"]))}</span>'
@@ -822,7 +803,7 @@ def console(key: str = "") -> HTMLResponse:
     )
 
     pct = round(b.get("spent_share", 0) * 100)
-    meter = "bar warn" if b.get("low") else "bar"
+    meter = "bar is-warn" if b.get("low") else "bar"
     credits = (
         f'<div class="{meter}"><span style="width:{min(100, pct)}%"></span></div>'
         if b.get("tracked")
@@ -849,7 +830,7 @@ def console(key: str = "") -> HTMLResponse:
     sc = d["schedule"]
     sched = ""
     if sc["known"]:
-        tone = " warn" if (sc["stale"] or sc["overdue"]) else ""
+        tone = " is-warn" if (sc["stale"] or sc["overdue"]) else ""
         if sc["stale"]:
             note = "reading may be stale"
         elif sc["overdue"]:
@@ -879,7 +860,7 @@ def console(key: str = "") -> HTMLResponse:
   <div class="top">
     <img class="mark" src="/assets/foxy.png" alt="" width="38" height="38">
     <h1>Foxy</h1>
-    <div class="state{" warn" if not d["ok"] else ""}" id="state">{state}</div>
+    <div class="state{" is-warn" if not d["ok"] else ""}" id="state">{state}</div>
     <a class="ico" href="/admin/logs?key={k}" title="Activity log" aria-label="Activity log">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
            stroke-linecap="round" stroke-linejoin="round">
@@ -905,7 +886,7 @@ def console(key: str = "") -> HTMLResponse:
     </div>
   </div>
 
-  {_delivery_card(d)}
+  {_status_card(d)}
 
   {attention}
 
