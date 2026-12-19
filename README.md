@@ -299,7 +299,8 @@ Only the Slack pair is required. Everything else widens coverage.
 | `DRY_RUN` | `0` | log alerts instead of posting |
 | `SERPER_API_KEY` |, | Google-quality search, **recommended**, 2,500 free |
 | `ANTHROPIC_API_KEY` |, | enables the LLM classifier |
-| `X_PROVIDER` | `free` | `free` / `twitterapi` / `none` |
+| `BLIPBIRD_API_KEY` | empty | For `X_PROVIDER=blipbird` in self-hosted runs. Paid X discovery, one page per query, billed before the local result cap. Missing key or HTTP failure uses free search. |
+| `X_PROVIDER` | `free` | `free` / `blipbird` / `twitterapi` (retired) / `none` |
 | `LINKEDIN_PROVIDER` | `free` | `free` / `apify` / `none` |
 | `POND_ACCESS_KEY` |, | Pond agent auth |
 | `PUBLIC_BASE_URL` |, | your public HTTPS URL |

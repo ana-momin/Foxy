@@ -57,6 +57,7 @@ class Settings:
 
     # --- Providers ---------------------------------------------------------
     x_provider: str = os.getenv("X_PROVIDER", "free").strip().lower()
+    blipbird_api_key: str = os.getenv("BLIPBIRD_API_KEY", "").strip()
     twitterapi_key: str = os.getenv("TWITTERAPI_KEY", "").strip()
 
     # Optional Google-quality search, used by the free X/LinkedIn providers.
