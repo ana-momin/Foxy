@@ -8,8 +8,8 @@ Two halves to this job, and they have very different economics:
       there is no free official route.
         * `free`       - search engines index public X posts. No key, no cost,
                          lower recall.
-        * `twitterapi` - twitterapi.io, ~$0.15 per 1,000 tweets. Much better
-                         recall. Drop-in: set TWITTERAPI_KEY.
+        * `blipbird`   - paid advanced search with BLIPBIRD_API_KEY.
+        * `twitterapi` - legacy route (service discontinued).
 
   HYDRATION - "given a post, get its full text and author"
       X's own syndication endpoint does this for free, forever, with no key.
@@ -23,6 +23,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import re
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -155,11 +156,7 @@ class FreeXProvider:
 
 
 class TwitterAPIProvider:
-    """twitterapi.io - ~$0.15 per 1,000 tweets, single x-api-key header.
-
-    Roughly 30x cheaper than X direct and returns real search results rather
-    than whatever a search engine happened to index.
-    """
+    """Advanced search with free discovery on request failure."""
 
     name = "twitterapi.io"
     ENDPOINT = "https://api.twitterapi.io/twitter/tweet/advanced_search"
@@ -173,12 +170,13 @@ class TwitterAPIProvider:
             with client(headers={"x-api-key": self.api_key}) as c:
                 r = c.get(
                     self.ENDPOINT,
+                    follow_redirects=False,
                     params={"query": query, "queryType": "Latest"},
                 )
                 r.raise_for_status()
                 data = r.json()
         except Exception as exc:  # noqa: BLE001
-            log.warning("twitterapi.io search failed (%s); falling back to free", exc)
+            log.warning("%s search failed (%s); falling back to free", self.name, exc)
             return FreeXProvider().search(query, limit)
 
         for t in (data.get("tweets") or [])[:limit]:
@@ -191,7 +189,12 @@ class TwitterAPIProvider:
                             str(t[key]).replace("Z", "+00:00")
                         )
                     except ValueError:
-                        pass
+                        try:
+                            created = parsedate_to_datetime(str(t[key]))
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+                    if created and created.tzinfo is None:
+                        created = created.replace(tzinfo=dt.timezone.utc)
                     break
             handle = author.get("userName") or author.get("screen_name") or ""
             tid = str(t.get("id") or t.get("id_str") or "")
@@ -214,12 +217,21 @@ class TwitterAPIProvider:
         return posts
 
 
+class BlipbirdProvider(TwitterAPIProvider):
+    name = "Blipbird"
+    ENDPOINT = "https://api.blipbird.com/twitter/tweet/advanced_search"
+
+
 def get_provider() -> XProvider | None:
     """Pick the provider from config. Never raises - a misconfigured paid
     provider silently degrades to the free one rather than killing the sweep."""
     choice = settings.x_provider
     if choice == "none":
         return None
+    if choice == "blipbird":
+        if settings.blipbird_api_key:
+            return BlipbirdProvider(settings.blipbird_api_key)
+        log.warning("X_PROVIDER=blipbird but BLIPBIRD_API_KEY is empty; using free mode")
     if choice == "twitterapi":
         if settings.twitterapi_key:
             return TwitterAPIProvider(settings.twitterapi_key)
